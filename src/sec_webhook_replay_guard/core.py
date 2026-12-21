@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import time
 from collections import deque
 from dataclasses import dataclass
 
 
 def sign(secret, body, timestamp, nonce):
-    message = f"{int(timestamp)}.{nonce}.".encode() + body
+    nonce_str = str(nonce)
+    if not nonce_str or "." in nonce_str:
+        raise ValueError("nonce must be non-empty and must not contain '.'")
+    ts = float(timestamp)
+    if not math.isfinite(ts):
+        raise ValueError("invalid timestamp")
+    message = f"{int(ts)}.{nonce_str}.".encode() + body
     return "sha256=" + hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
 
 
@@ -48,25 +55,33 @@ class ReplayGuard:
 
     def check(self, nonce, timestamp, now=None):
         now = self.clock() if now is None else float(now)
+        if not math.isfinite(now):
+            return ReplayDecision(False, "invalid clock")
         self._prune(now)
-        if not nonce:
-            return ReplayDecision(False, "missing nonce")
+        nonce_str = str(nonce) if nonce is not None else ""
+        if not nonce_str or "." in nonce_str:
+            return ReplayDecision(False, "invalid nonce" if nonce_str else "missing nonce")
         try:
             ts = float(timestamp)
         except Exception:
             return ReplayDecision(False, "invalid timestamp")
+        if not math.isfinite(ts):
+            return ReplayDecision(False, "invalid timestamp")
         if abs(now - ts) > self.tolerance_seconds:
             return ReplayDecision(False, "timestamp outside tolerance")
-        if nonce in self._nonces:
+        if nonce_str in self._nonces:
             return ReplayDecision(False, "nonce already seen")
         return ReplayDecision(True, "")
 
-    def record(self, nonce, timestamp=None):
-        now = self.clock() if timestamp is None else float(timestamp)
-        self._prune(now)
+    def record(self, nonce, timestamp=None, now=None):
+        entry_ts = self.clock() if timestamp is None else float(timestamp)
+        prune_now = entry_ts if now is None else float(now)
+        if not (math.isfinite(entry_ts) and math.isfinite(prune_now)):
+            raise ValueError("invalid timestamp")
+        self._prune(prune_now)
         if nonce in self._nonces:
             return False
-        self._nonces[nonce] = now
+        self._nonces[nonce] = entry_ts
         self._order.append(nonce)
         while len(self._order) > self.max_nonces:
             oldest = self._order.popleft()
@@ -74,7 +89,8 @@ class ReplayGuard:
         return True
 
     def verify(self, secret, body, timestamp, nonce, signature, now=None):
-        decision = self.check(nonce, timestamp, now=now)
+        now_val = self.clock() if now is None else float(now)
+        decision = self.check(nonce, timestamp, now=now_val)
         if not decision.allowed:
             return decision
         try:
@@ -84,7 +100,7 @@ class ReplayGuard:
         expected = sign(secret, body, ts, nonce)
         if not hmac.compare_digest(expected, signature or ""):
             return ReplayDecision(False, "invalid signature")
-        self.record(nonce, ts)
+        self.record(nonce, max(now_val, float(ts)), now=now_val)
         return ReplayDecision(True, "")
 
     @property
